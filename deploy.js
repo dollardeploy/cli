@@ -740,6 +740,8 @@ const createApiClient = (auth, { onInvalidToken } = {}) => {
       download(withQuery(`/api/app/${encodeURIComponent(id)}/scan/report`, { scanId })),
     writeAppPatch: (id, data) => post(`/api/app/${encodeURIComponent(id)}/patch`, data),
     listAppFiles: id => get(`/api/app/${encodeURIComponent(id)}/file`),
+    deleteAppFile: (id, fileId) =>
+      del(`/api/app/${encodeURIComponent(id)}/file/${encodeURIComponent(fileId)}`),
     createChangeRequest: (id, data) =>
       post(`/api/app/${encodeURIComponent(id)}/change-request`, data),
     backupApp: id => post(`/api/app/${encodeURIComponent(id)}/backup`),
@@ -2971,7 +2973,19 @@ const formatPatchRow = file => {
   };
 };
 
+/**
+ * The patches deleting this one removes: it and the later ones, which are made on top of it.
+ * Undefined when it is not a patch of the app.
+ * @param {{ id: string }[]} patches The app patches in build order
+ */
+const patchChainFrom = (patches, patchId) => {
+  const index = patches.findIndex(patch => patch.id === patchId);
+  return index === -1 ? undefined : patches.slice(index);
+};
+
 const APP_PATCH_HELP = `ddc app patch list <app-id>                List the app patches in the order builds apply them
+ddc app patch remove <app-id> <patch-id> [--yes]
+                                           Remove a patch and the later patches made on top of it
 ddc app patch <app-id> <file>... [--delete <path>]... --reason <text>
 
 Saves the local content of each file (path relative to the repository root, run it from there)
@@ -2981,15 +2995,45 @@ as a patch applied on every build, without pushing to git. At most 10 files per 
 Propose the patches as a pull request with: ddc app pr <app-id>`;
 
 const cmdAppPatch = async (api, positional, flags) => {
-  if (positional[0] === "list" || positional[0] === "ls") {
+  const sub = positional[0];
+  if (sub === "list" || sub === "ls" || sub === "remove" || sub === "rm") {
     const appId = positional[1];
-    if (!appId) {
+    const patchId = positional[2];
+    if (!appId || ((sub === "remove" || sub === "rm") && !patchId)) {
       logger.info(APP_PATCH_HELP);
       process.exit(1);
     }
     // The API lists the app files first, then the patches in build order
     const patches = (await api.listAppFiles(appId)).filter(file => file.type === "patch");
-    output(jsonOutput ? patches : patches.map(formatPatchRow));
+    if (sub === "list" || sub === "ls") {
+      output(jsonOutput ? patches : patches.map(formatPatchRow));
+      return;
+    }
+
+    const chain = patchChainFrom(patches, patchId);
+    if (!chain) {
+      throw new Error(
+        `${patchId} is not a patch of app ${appId}, see \`ddc app patch list ${appId}\``
+      );
+    }
+    if (!flags.yes && !flags.force) {
+      const later =
+        chain.length > 1
+          ? ` and ${chain.length - 1} later patch(es) made on top of it:\n` +
+            chain.map(patch => `  ${patch.id}  ${patch.path}`).join("\n")
+          : "";
+      const ok = await confirm(`This removes patch ${patchId}${later}\nContinue?`);
+      if (!ok) {
+        logger.info("Aborted.");
+        return;
+      }
+    }
+
+    await api.deleteAppFile(appId, patchId);
+    logger.info(`Removed ${chain.length} patch(es). The next build runs without them.`);
+    output({
+      removed: jsonOutput ? chain.map(patch => patch.id) : chain.map(p => p.id).join(", ")
+    });
     return;
   }
 
@@ -3429,6 +3473,7 @@ ${INSPECT_COMMANDS_HELP}
   app scan get <id>             Show the latest dependency scan
   app scan report <id>          Download the full scan report (JSON)
   app patch list <id>           List the app patches in build order, with their pull requests
+  app patch remove <id> <pid>   Remove a patch and the later patches on top of it (--yes)
   app patch <id> <file>...      Save local files as a patch applied on every build (--reason)
   app pr <id>                   Open a GitHub pull request with the app patches
   app backup <id>               Back up an app (--wait to wait for it)
@@ -3861,5 +3906,6 @@ module.exports = {
   parseEnvAssignments,
   collectPatchFiles,
   formatPatchRow,
+  patchChainFrom,
   formatScanSummary
 };

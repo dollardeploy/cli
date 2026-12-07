@@ -551,10 +551,11 @@ ddc app scan report <app-id> --output - | jq .
 
 ### `ddc app patch`
 
-Change repository files of an app without pushing to git. Run it from the repository root: each file is read from your folder and saved with its full content as a patch, which every build applies on top of the checkout. At most 10 files per patch. Remove a patch in the app files in the dashboard (this also removes the later patches).
+Change repository files of an app without pushing to git. Run it from the repository root: each file is read from your folder and saved with its full content as a patch, which every build applies on top of the checkout. At most 10 files per patch. Removing a patch also removes the later patches, which are made on top of it.
 
 ```bash
 ddc app patch list <app-id>               # Patches in build order: reason, writer, pull request
+ddc app patch remove <app-id> <patch-id>  # Also removes the later patches made on top of it (--yes skips asking)
 ddc app patch <app-id> package.json package-lock.json --reason "Bump express to 4.21.2"
 ddc app patch <app-id> --delete legacy/setup.js --reason "Remove the unused setup script"
 ```
