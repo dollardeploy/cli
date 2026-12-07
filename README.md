@@ -235,6 +235,15 @@ Prepare a host for deployment. This will install the necessary services and conf
 ddc host prepare <host-id>
 ```
 
+### `ddc host backup <id>`
+
+Back up the host's services (databases and other backed up services) to the backup storage. Prints the queued task; with `--wait` waits for it (up to 30 minutes, `--timeout <ms>`) and lists the backups it made. See [`ddc backup`](#ddc-backup).
+
+```bash
+ddc host backup <host-id>
+ddc host backup <host-id> --wait
+```
+
 ### `ddc host inspect`
 
 Check a host and get a report of 13 areas (containers, Docker, journal, kernel, packages, boot, resources, services, ports and firewall, web analytics, SSH access, managed services and apps), each with an ok, warn or error status. Inspection only reads, it changes nothing on the server and masks secrets in the output. Needs the Maintain role.
@@ -494,6 +503,100 @@ ddc app remove <app-id> --yes       # Skip confirmation
 | `--keep`           | Keep the app configuration (undeploy only) |
 | `--yes`, `--force` | Skip confirmation prompt                   |
 | `--timeout`        | Timeout in milliseconds (default: 600000)  |
+
+### `ddc app health <id>`
+
+Check that the app answers. DollarDeploy probes the app address with the app's health check settings (`APP_HEALTHCHECK_ENABLE`, `HEALTH_URL` or `APP_HEALTHCHECK_PATH`, `APP_HEALTHCHECK_SUCCESS_CODE`), the same check a deploy uses. Answers are shared for 10 seconds, `--fresh` checks again. Exits with 1 when the app does not answer; a skipped check (disabled, or a private address DollarDeploy cannot reach) exits with 0.
+
+```bash
+ddc app health <app-id>
+ddc app health <app-id> --fresh --json
+```
+
+`ddc deploy` uses the same check after deploying, so it no longer fetches the app URL from your machine.
+
+### `ddc app builds <id>`
+
+List the app builds, newest first, with the commit, build time, size and the deploy of each. `*` marks the build running now.
+
+```bash
+ddc app builds <app-id>
+ddc app builds <app-id> --limit 50 --json
+```
+
+### `ddc app env`
+
+Set or remove single env vars. The other env vars stay as they are. The change applies on the next deploy (`ddc deploy --appId <app-id>`).
+
+```bash
+ddc app env set <app-id> NODE_ENV=production API_URL=https://api.example.com
+ddc app env set <app-id> --from-file .env.production      # KEY=VALUE lines, # comments
+ddc app env unset <app-id> OLD_FLAG LEGACY_URL
+```
+
+Values given as arguments win over the same keys from `--from-file`.
+
+### `ddc app scan`
+
+Scan the app dependencies (lockfile from the app repository) for known vulnerabilities, malware and actively exploited issues (OSV and CISA KEV).
+
+```bash
+ddc app scan <app-id>                     # Run a scan, wait, show the counts per severity
+ddc app scan <app-id> --fresh             # Rescan without the cached dependency details
+ddc app scan get <app-id>                 # The latest scan, without running one
+ddc app scan report <app-id>              # Download the full JSON report of the latest scan
+ddc app scan report <app-id> --scan <scan-id> --output report.json
+ddc app scan report <app-id> --output - | jq .
+```
+
+### `ddc app patch`
+
+Change repository files of an app without pushing to git. Run it from the repository root: each file is read from your folder and saved with its full content as a patch, which every build applies on top of the checkout. At most 10 files per patch. Remove a patch in the app files in the dashboard (this also removes the later patches).
+
+```bash
+ddc app patch list <app-id>               # Patches in build order: reason, writer, pull request
+ddc app patch <app-id> package.json package-lock.json --reason "Bump express to 4.21.2"
+ddc app patch <app-id> --delete legacy/setup.js --reason "Remove the unused setup script"
+```
+
+| Option            | Description                                           |
+| ----------------- | ----------------------------------------------------- |
+| `--reason <text>` | Why the files change (required)                       |
+| `--delete <path>` | Delete a file in the build (repeat or comma separate) |
+
+### `ddc app pr <id>`
+
+Open a GitHub pull request with the app patches, so they can land in the repository. Needs the DollarDeploy GitHub App with write access to the repository.
+
+```bash
+ddc app pr <app-id>                                   # All patches
+ddc app pr <app-id> --patch <patch-id>                # Up to this patch, in build order
+ddc app pr <app-id> --title "Fix vulnerable deps" --body-file pr.md
+```
+
+### `ddc app backup <id>`
+
+Back up an app. Prints the queued task; with `--wait` waits for it (up to 30 minutes, `--timeout <ms>`) and lists the backups it made.
+
+```bash
+ddc app backup <app-id>
+ddc app backup <app-id> --wait
+```
+
+### `ddc backup`
+
+List, show and download backups.
+
+```bash
+ddc backup list                               # 20 newest backups
+ddc backup list --app <app-id> --status completed
+ddc backup list --host <host-id> --limit 50
+ddc backup get <backup-id>
+ddc backup download <backup-id>               # Saves to the file name the server suggests
+ddc backup download <backup-id> --output db.sql.gz --force
+```
+
+Downloaded files are only readable by you (mode 600) and are never overwritten without `--force`.
 
 ### `ddc template list`
 
