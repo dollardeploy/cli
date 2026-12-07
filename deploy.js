@@ -172,7 +172,14 @@ const findAuth = baseUrl => {
   return { baseUrl: resolvedBaseUrl };
 };
 
-const updateAuth = (apiKey, baseUrl) => {
+/**
+ * Saves the API key and base URL to the auth file.
+ * @param {string} apiKey
+ * @param {string} [baseUrl]
+ * @param {{ oauth?: boolean }} [options] oauth: the key was minted by `ddc auth` browser sign-in,
+ *   so the next browser sign-in may revoke it. Pasted keys are never revoked.
+ */
+const updateAuth = (apiKey, baseUrl, { oauth = false } = {}) => {
   let existing = {};
   if (fs.existsSync(AUTH_FILE)) {
     existing = JSON.parse(fs.readFileSync(AUTH_FILE, "utf-8").trim());
@@ -180,7 +187,8 @@ const updateAuth = (apiKey, baseUrl) => {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
   fs.writeFileSync(
     AUTH_FILE,
-    JSON.stringify({ ...existing, apiKey, baseUrl }, null, 2) + "\n",
+    JSON.stringify({ ...existing, apiKey, baseUrl, oauth: oauth || undefined }, null, 2) +
+      "\n",
     {
       mode: 0o600
     }
@@ -229,7 +237,7 @@ const confirm = async question => {
   }
 };
 
-// ─── Browser login (OAuth authorization code + PKCE) ─────────────────────────
+// --- Browser login (OAuth authorization code + PKCE) ---
 
 const fetchOAuthJson = async (url, init = {}) => {
   const response = await fetch(url, {
@@ -380,7 +388,7 @@ const startCallbackServer = state =>
     });
   });
 
-/** Opens the URL in the default browser, without a shell. Returns false if it could not. */
+/** Opens the URL in the default browser, without a shell. A missing opener only logs a warning. */
 const openBrowser = url => {
   const [command, args] =
     process.platform === "darwin"
@@ -388,14 +396,9 @@ const openBrowser = url => {
       : process.platform === "win32"
         ? ["rundll32", ["url.dll,FileProtocolHandler", url]]
         : ["xdg-open", [url]];
-  try {
-    const child = spawn(command, args, { detached: true, stdio: "ignore" });
-    child.on("error", () => logger.warn("Could not open the browser, open the URL above."));
-    child.unref();
-    return true;
-  } catch {
-    return false;
-  }
+  const child = spawn(command, args, { detached: true, stdio: "ignore" });
+  child.on("error", () => logger.warn("Could not open the browser, open the URL above."));
+  child.unref();
 };
 
 /** Reads the redirected URL pasted by the user, for when the browser is on another machine */
@@ -414,13 +417,48 @@ const promptCallbackUrl = async (state, signal) => {
  * @param {NodeJS.ProcessEnv} [env]
  */
 const isNoBrowserLogin = (flags, env = process.env) =>
-  flags["no-browser"] === true || Boolean(env.SSH_CONNECTION || env.SSH_TTY);
+  Boolean(flags["no-browser"] || env.SSH_CONNECTION || env.SSH_TTY);
 
 /** Rejects with the signal's reason once it is aborted */
 const rejectOnAbort = signal =>
   new Promise((_, reject) => {
     signal.addEventListener("abort", () => reject(signal.reason), { once: true });
   });
+
+/**
+ * Revokes the token an earlier browser sign-in saved, so signing in again leaves no unused key.
+ * Only a token minted by browser sign-in for the same server is revoked, never a pasted API key.
+ * Best effort: a failure only logs a warning.
+ * @param {string | undefined} revocationEndpoint From the OAuth server metadata
+ * @param {{ apiKey?: string, baseUrl?: string, oauth?: boolean }} previous Auth file before sign-in
+ * @param {string} token The new token
+ * @param {string} baseUrl
+ * @returns {Promise<boolean>} Whether a revoke request was sent
+ */
+const revokePreviousToken = async (revocationEndpoint, previous, token, baseUrl) => {
+  if (
+    !isHttpUrl(revocationEndpoint) ||
+    !previous.oauth ||
+    !previous.apiKey ||
+    previous.apiKey === token ||
+    previous.baseUrl !== baseUrl
+  ) {
+    return false;
+  }
+
+  try {
+    await fetchOAuthJson(revocationEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: previous.apiKey, token_type_hint: "access_token" }),
+      signal: AbortSignal.timeout(10000)
+    });
+    logger.verbose("Revoked the token of the previous sign-in");
+  } catch (error) {
+    logger.warn(`Could not revoke the previous token: ${error.message}`);
+  }
+  return true;
+};
 
 /**
  * Signs in through the browser and saves the token to the auth file.
@@ -495,7 +533,14 @@ const browserLogin = async (baseUrl, { noBrowser = false } = {}) => {
       throw new Error("The token endpoint returned no access_token.");
     }
 
-    updateAuth(token.access_token, baseUrl);
+    const previous = readAuthFile();
+    updateAuth(token.access_token, baseUrl, { oauth: true });
+    await revokePreviousToken(
+      oauth.revocation_endpoint,
+      previous,
+      token.access_token,
+      baseUrl
+    );
     return token.access_token;
   } finally {
     clearTimeout(timer);
@@ -580,7 +625,7 @@ const createApiClient = (auth, { onInvalidToken } = {}) => {
       body: body === undefined ? undefined : JSON.stringify(body)
     });
     logger.verbose(
-      `${method} ${url} (status: ${response.status}) Δ ${Date.now() - startTime}ms`
+      `${method} ${url} (status: ${response.status}) in ${Date.now() - startTime}ms`
     );
     return response;
   };
@@ -1017,6 +1062,9 @@ const printDeployOverview = ({
 
 // ─── Argument parser ─────────────────────────────────────────────────────────
 
+/** Flags that never take a value, so `--no-browser <id>` keeps <id> as a positional argument */
+const BOOLEAN_FLAGS = ["no-browser", "paste"];
+
 const parseArgs = argv => {
   const positional = [];
   const flags = {};
@@ -1030,7 +1078,7 @@ const parseArgs = argv => {
     if (arg.startsWith("--")) {
       const key = arg.slice(2);
       const next = argv[i + 1];
-      if (next && !next.startsWith("--")) {
+      if (next && !next.startsWith("--") && !BOOLEAN_FLAGS.includes(key)) {
         if (flags[key] !== undefined && key === "env") {
           // Only allow multiple env values if the key is "env"
           if (!Array.isArray(flags[key])) {
@@ -1082,7 +1130,9 @@ const cmdAuth = async (_api, _positional, flags) => {
     return;
   }
 
-  if (flags.paste) {
+  // A key piped into `ddc auth` (`echo $KEY | ddc auth`) is saved, as before browser sign-in
+  const isPipedKey = !process.stdin.isTTY && !flags["no-browser"];
+  if (flags.paste || isPipedKey) {
     const key = await prompt("Enter your DollarDeploy API key: ");
     if (!key) {
       logger.error("No API key provided. Aborting.");
@@ -3132,7 +3182,11 @@ const main = async () => {
 
     // Sign in again only for a key from the auth file and when someone is at the terminal.
     // Keys from --api-key or DOLLARDEPLOY_API_KEY, and CI runs, fail and keep the auth file.
-    const canRelogin = auth.source === "file" && process.stdin.isTTY && process.stderr.isTTY;
+    // A --base-url other than the saved one must not replace the saved token and server.
+    const baseUrlFlag = flags["base-url"] || flags.baseUrl;
+    const isSavedBaseUrl = !baseUrlFlag || baseUrlFlag === readAuthFile().baseUrl;
+    const canRelogin =
+      auth.source === "file" && isSavedBaseUrl && process.stdin.isTTY && process.stderr.isTTY;
     const handleInvalidToken = () => {
       logger.info("Your DollarDeploy token is unknown or was revoked, signing in again...");
       return browserLogin(auth.baseUrl, { noBrowser: isNoBrowserLogin(flags) });
@@ -3252,6 +3306,8 @@ module.exports = {
   isInvalidTokenResponse,
   isNoBrowserLogin,
   OAUTH_LOGIN_TIMEOUT,
+  parseArgs,
+  revokePreviousToken,
   parseCallbackUrl,
   startCallbackServer,
   REVOKED_TOKEN_MESSAGE,
