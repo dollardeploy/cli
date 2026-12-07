@@ -212,6 +212,12 @@ const prompt = (question, signal) =>
       rl.close();
       reject(signal.reason);
     };
+    // Ctrl+C at the prompt cancels it; without this readline only pauses stdin and a pending
+    // sign-in keeps the process alive until its deadline
+    rl.on("SIGINT", () => {
+      rl.close();
+      reject(new Error("Cancelled."));
+    });
     if (signal?.aborted) {
       handleAbort();
       return;
@@ -1144,6 +1150,12 @@ const cmdAuth = async (_api, _positional, flags) => {
     const key = await prompt("Enter your DollarDeploy API key: ");
     if (!key) {
       logger.error("No API key provided. Aborting.");
+      process.exit(1);
+    }
+    if (URL.canParse(key)) {
+      logger.error(
+        "That is a URL, not an API key. To sign in with the browser, run `ddc auth --no-browser` in a terminal."
+      );
       process.exit(1);
     }
 
