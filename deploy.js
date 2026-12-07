@@ -344,7 +344,6 @@ const startCallbackServer = state =>
     code.catch(() => {});
 
     const server = http.createServer((req, res) => {
-      const url = new URL(req.url ?? "/", "http://127.0.0.1");
       const reply = (status, title, message) => {
         res.writeHead(status, {
           "Content-Type": "text/html; charset=utf-8",
@@ -352,6 +351,13 @@ const startCallbackServer = state =>
         });
         res.end(callbackPage(title, message));
       };
+
+      // A malformed request path (like //%5B) must not crash the sign-in
+      if (!URL.canParse(req.url ?? "/", "http://127.0.0.1")) {
+        reply(400, "Bad request", "This page is not part of the DollarDeploy sign-in.");
+        return;
+      }
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
 
       if (url.pathname !== "/callback") {
         reply(404, "Not found", "This page is not part of the DollarDeploy sign-in.");
@@ -3184,14 +3190,14 @@ const main = async () => {
 
     // Sign in again only for a key from the auth file and when someone is at the terminal.
     // Keys from --api-key or DOLLARDEPLOY_API_KEY, and CI runs, fail and keep the auth file.
-    // A --base-url other than the saved one must not replace the saved token and server.
-    // Checked last, so keys from flags or env never read the auth file here.
-    const baseUrlFlag = flags["base-url"] || flags.baseUrl;
+    // Only against the server the key was saved for: a --base-url or DOLLARDEPLOY_BASE_URL
+    // pointing elsewhere must not replace the saved token. Checked last, so keys from flags or
+    // env never read the auth file here.
     const canRelogin =
       auth.source === "file" &&
       process.stdin.isTTY &&
       process.stderr.isTTY &&
-      (!baseUrlFlag || baseUrlFlag === readAuthFile().baseUrl);
+      auth.baseUrl === (readAuthFile().baseUrl ?? DEFAULT_BASE_URL);
     const handleInvalidToken = () => {
       logger.info("Your DollarDeploy token is unknown or was revoked, signing in again...");
       return browserLogin(auth.baseUrl, { noBrowser: isNoBrowserLogin(flags) });
