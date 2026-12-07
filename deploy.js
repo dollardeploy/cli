@@ -47,6 +47,12 @@ const PROVIDER_ALIASES = {
   verda: "datacrunch"
 };
 
+/** The user-facing name of a provider the API returns, i.e. datacrunch -> verda */
+const displayProvider = provider =>
+  Object.keys(PROVIDER_ALIASES).find(alias => PROVIDER_ALIASES[alias] === provider) ??
+  provider ??
+  "";
+
 const normalizeProvider = provider =>
   provider ? (PROVIDER_ALIASES[provider] ?? provider) : provider;
 
@@ -723,6 +729,23 @@ const createApiClient = (auth, { onInvalidToken } = {}) => {
     deployApp: (id, options = {}) => post(`/api/app/${id}/deploy`, options),
     deleteApp: id => del(`/api/app/${id}`),
     removeApp: (id, options = { deleteApp: false }) => post(`/api/app/${id}/remove`, options),
+    getAppHealth: (id, skipCache) =>
+      get(withQuery(`/api/app/${encodeURIComponent(id)}/health`, { skipCache })),
+    listAppBuilds: id => get(`/api/app/${encodeURIComponent(id)}/builds`),
+    updateAppEnv: (id, data) => patch(`/api/app/${encodeURIComponent(id)}/env`, data),
+    scanApp: (id, skipCache) =>
+      post(withQuery(`/api/app/${encodeURIComponent(id)}/scan`, { skipCache })),
+    getAppScan: id => get(`/api/app/${encodeURIComponent(id)}/scan`),
+    downloadAppScanReport: (id, scanId) =>
+      download(withQuery(`/api/app/${encodeURIComponent(id)}/scan/report`, { scanId })),
+    writeAppPatch: (id, data) => post(`/api/app/${encodeURIComponent(id)}/patch`, data),
+    createChangeRequest: (id, data) =>
+      post(`/api/app/${encodeURIComponent(id)}/change-request`, data),
+    backupApp: id => post(`/api/app/${encodeURIComponent(id)}/backup`),
+    backupHost: id => post(`/api/host/${encodeURIComponent(id)}/backup`),
+    listBackups: status => get(withQuery("/api/backup", { status })),
+    getBackup: id => get(`/api/backup/${encodeURIComponent(id)}`),
+    downloadBackup: id => download(`/api/backup/${encodeURIComponent(id)}/download`),
     listSshKeys: () => get("/api/settings/privateKey"),
     createSshKey: data => post("/api/settings/privateKey/create", data),
     deleteSshKey: id => del(`/api/settings/privateKey/${id}`),
@@ -786,46 +809,45 @@ const waitForTask = async (api, taskId, timeout = DEFAULT_TIMEOUT) => {
   throw new Error(`Task ${taskId} timed out after ${timeout}ms`);
 };
 
-const RETRY_HTTP_ERRORS = [502, 503, 504];
-
-const checkUrl = async (url, maxRetries = 20, retryDelay = 2000) => {
-  logger.verbose(`Checking ${url}...`);
-
-  for (let i = 0; i < maxRetries; i++) {
-    try {
-      const response = await fetch(url, {
-        method: "GET",
-        headers: { "User-Agent": "DollarDeploy-CLI/" + packageJson.version },
-        signal: AbortSignal.timeout(10000)
-      });
-
-      if (!RETRY_HTTP_ERRORS.includes(response.status)) {
-        logger.verbose(`URL responding (status: ${response.status})`);
-        return response.status;
-      }
-
-      logger.verbose(`URL ${url} status ${response.status}, retrying...`);
-    } catch (error) {
-      logger.verbose(`Attempt ${i + 1}/${maxRetries}: ${error.message}`);
+/**
+ * Waits until the app answers the deploy health check, probed by DollarDeploy (not from this
+ * machine), so the accepted status codes and the health path match the deploy check.
+ * @returns {Promise<{ ok: boolean, skipped?: boolean, status?: number, message?: string }>}
+ */
+const waitForAppHealth = async (api, appId, maxAttempts = 20, retryDelay = 2000) => {
+  let health;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    health = await api.getAppHealth(appId, true);
+    if (health.ok || health.skipped) {
+      return health;
     }
-
-    if (i < maxRetries - 1) {
+    logger.verbose(
+      `Attempt ${attempt}/${maxAttempts}: ${health.status ?? ""} ${health.message ?? ""}`
+    );
+    if (attempt < maxAttempts) {
       await sleep(retryDelay);
     }
   }
-
-  throw new Error(`URL ${url} not accessible after ${maxRetries} attempts`);
+  return health;
 };
 
-// Verify the deployed URL is responding, but never fail the deploy over it —
-// the app is already deployed, so a slow first boot shouldn't report an error.
-const verifyDeployedUrl = async appUrl => {
+// Verify the deployed app answers, but never fail the deploy over it: the app is already
+// deployed, so a slow first boot shouldn't report an error.
+const verifyDeployedUrl = async (api, appId, appUrl) => {
   logger.info(`Checking ${appUrl}...`);
   try {
-    await checkUrl(appUrl);
-    logger.info(`Deployed: ${appUrl}`);
+    const health = await waitForAppHealth(api, appId);
+    if (health.ok) {
+      logger.info(`Deployed: ${appUrl}`);
+    } else if (health.skipped) {
+      logger.info(`Deployed: ${appUrl} (health check skipped: ${health.message ?? "n/a"})`);
+    } else {
+      logger.warn(
+        `Deployed, but ${appUrl} is not healthy yet: ${health.status ?? ""} ${health.message ?? ""}`.trim()
+      );
+    }
   } catch (error) {
-    logger.warn(`Deployed, but ${appUrl} is not responding yet: ${error.message}`);
+    logger.warn(`Deployed, but the health check of ${appUrl} failed: ${error.message}`);
   }
 };
 
@@ -1076,8 +1098,10 @@ const printDeployOverview = ({
 
 // ─── Argument parser ─────────────────────────────────────────────────────────
 
-/** Flags that never take a value, so `--no-browser <id>` keeps <id> as a positional argument */
-const BOOLEAN_FLAGS = ["no-browser", "paste"];
+/** Switches that never take a value, so `--no-browser <id>` keeps <id> as a positional argument */
+const BOOLEAN_FLAGS = ["no-browser", "paste", "fresh", "wait", "force", "yes", "keep"];
+/** Flags that may repeat, e.g. `--env A=1 --env B=2` */
+const MULTI_VALUE_FLAGS = ["env", "delete"];
 
 const parseArgs = argv => {
   const positional = [];
@@ -1093,8 +1117,8 @@ const parseArgs = argv => {
       const key = arg.slice(2);
       const next = argv[i + 1];
       if (next && !next.startsWith("--") && !BOOLEAN_FLAGS.includes(key)) {
-        if (flags[key] !== undefined && key === "env") {
-          // Only allow multiple env values if the key is "env"
+        if (flags[key] !== undefined && MULTI_VALUE_FLAGS.includes(key)) {
+          // Repeated --env and --delete flags collect all their values
           if (!Array.isArray(flags[key])) {
             flags[key] = [flags[key]];
           }
@@ -1184,6 +1208,7 @@ const cmdHostList = async (api, _positional, flags) => {
     id: h.id,
     name: h.name || "",
     status: h.status ?? "draft",
+    provider: displayProvider(h.provider),
     ip: h.ipAddress || "",
     apps: h.apps?.length ?? 0,
     createdAt: h.createdAt
@@ -1894,7 +1919,7 @@ const cmdAppDeploy = async (api, _positional, flags) => {
     await waitForTask(api, task.id, timeout);
 
     const appUrl = `https://${hostname}`;
-    await verifyDeployedUrl(appUrl);
+    await verifyDeployedUrl(api, app.id, appUrl);
 
     output({ id: app.id, name: app.name, url: appUrl, status: "deployed" });
   } else if (templateId) {
@@ -1923,7 +1948,7 @@ const cmdAppDeploy = async (api, _positional, flags) => {
     }
 
     const appUrl = `https://${hostname}`;
-    await verifyDeployedUrl(appUrl);
+    await verifyDeployedUrl(api, completedTask.appId, appUrl);
 
     output({ id: completedTask.appId, url: appUrl, status: "deployed" });
   }
@@ -2646,29 +2671,463 @@ ${INSPECT_OPTIONS_HELP}`);
 
   if (sub === "download") {
     const response = await api.downloadInspection(hostId, flags.inspection);
-    const target =
-      flags.output || dispositionFileName(response) || `inspection-${hostId}.json`;
-    const body = Readable.fromWeb(response.body);
-    if (target === "-") {
-      await pipeline(body, process.stdout);
-      return;
+    // Host logs are in the output (secrets masked), saveDownload keeps the file private
+    const target = await saveDownload(
+      response,
+      flags.output || dispositionFileName(response) || `inspection-${hostId}.json`,
+      flags.force === true
+    );
+    if (target !== "-") {
+      logger.info(`Inspection output saved to ${target}`);
     }
-
-    // Host logs are in the output (secrets masked), keep the file private
-    await pipeline(
-      body,
-      fs.createWriteStream(target, { flags: flags.force ? "w" : "wx", mode: 0o600 })
-    ).catch(err => {
-      if (err.code === "EEXIST") {
-        throw new Error(`${target} already exists, use --force to overwrite it`);
-      }
-      throw err;
-    });
-    logger.info(`Inspection output saved to ${target}`);
     return;
   }
 
   logger.error("ddc host inspect <create|get|list|download> <host-id>");
+  process.exit(1);
+};
+
+// --- App health, builds, env, scan, patch, pull request and backups ---
+
+/** Backups of large apps or databases may run long, the server allows up to 30 minutes */
+const BACKUP_TIMEOUT = 30 * 60 * 1000;
+
+const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Env vars from KEY=VALUE arguments. The value may be empty or contain "=".
+ * @param {string[]} assignments
+ * @returns {Record<string, string>}
+ */
+const parseEnvAssignments = assignments => {
+  const vars = {};
+  for (const assignment of assignments) {
+    const index = assignment.indexOf("=");
+    const key = index > 0 ? assignment.slice(0, index) : "";
+    if (!ENV_KEY_PATTERN.test(key)) {
+      throw new Error(`"${assignment}" is not KEY=VALUE with a valid env var name`);
+    }
+    vars[key] = assignment.slice(index + 1);
+  }
+  return vars;
+};
+
+/**
+ * Repository relative path of a local file: forward slashes, no leading "./".
+ * Rejects absolute paths, paths outside the repository and control characters.
+ */
+const toRepoPath = file => {
+  const normalized = path.posix.normalize(String(file).split(path.sep).join("/"));
+  if (
+    path.isAbsolute(file) ||
+    normalized.startsWith("/") ||
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("../") ||
+    /[\x00-\x1f\x7f]/.test(normalized)
+  ) {
+    throw new Error(`${file}: use a path relative to the repository root`);
+  }
+  return normalized;
+};
+
+/**
+ * Files of a patch: changed files with their full local content, then deleted paths.
+ * @param {string[]} changed Local paths, relative to the repository root (the current folder)
+ * @param {string[]} deleted Repository paths to delete
+ * @param {(file: string) => string} readFile
+ */
+const collectPatchFiles = (changed, deleted, readFile) => [
+  ...changed.map(file => ({ path: toRepoPath(file), content: readFile(file) })),
+  ...deleted.map(file => ({ path: toRepoPath(file), delete: true }))
+];
+
+const SCAN_SEVERITIES = [
+  "critical",
+  "high",
+  "moderate",
+  "low",
+  "unknown",
+  "malware",
+  "exploited"
+];
+
+/** One row per scan: the headline and the number of findings per severity */
+const formatScanSummary = scan => ({
+  id: scan.id,
+  createdAt: scan.createdAt,
+  message: scan.message,
+  ref: scan.result.ref,
+  lockfile: scan.result.lockfile ?? "",
+  scanned: scan.result.scanned,
+  ...Object.fromEntries(
+    SCAN_SEVERITIES.map(severity => [severity, (scan.result[severity] ?? []).length])
+  ),
+  risk: scan.result.risk?.score ?? ""
+});
+
+const formatSize = bytes => {
+  if (bytes === null || bytes === undefined) {
+    return "";
+  }
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = Number(bytes);
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+};
+
+/**
+ * Streams a download to a private file (or stdout for "-"), never overwriting without --force.
+ * @returns {Promise<string>} Where it was saved
+ */
+const saveDownload = async (response, target, force) => {
+  const body = Readable.fromWeb(response.body);
+  if (target === "-") {
+    await pipeline(body, process.stdout);
+    return target;
+  }
+
+  await pipeline(
+    body,
+    fs.createWriteStream(target, { flags: force ? "w" : "wx", mode: 0o600 })
+  ).catch(err => {
+    if (err.code === "EEXIST") {
+      throw new Error(`${target} already exists, use --force to overwrite it`);
+    }
+    throw err;
+  });
+  return target;
+};
+
+const cmdAppHealth = async (api, positional, flags) => {
+  const appId = positional[0] || flags.appId;
+  if (!appId || flags.help) {
+    logger.info("ddc app health <app-id> [--fresh]");
+    process.exit(appId ? 0 : 1);
+  }
+
+  const health = await api.getAppHealth(appId, flags.fresh === true || undefined);
+  output(
+    jsonOutput
+      ? health
+      : {
+          ok: health.ok,
+          url: health.url ?? "",
+          status: health.status ?? "",
+          elapsed: health.elapsed != null ? `${health.elapsed}ms` : "",
+          skipped: health.skipped ?? false,
+          message: health.message ?? ""
+        }
+  );
+  if (!health.ok && !health.skipped) {
+    process.exitCode = 1;
+  }
+};
+
+const cmdAppBuilds = async (api, positional, flags) => {
+  const appId = positional[0] || flags.appId;
+  if (!appId || flags.help) {
+    logger.info("ddc app builds <app-id> [--limit <n>]");
+    process.exit(appId ? 0 : 1);
+  }
+
+  const builds = (await api.listAppBuilds(appId)).slice(0, Number(flags.limit) || 20);
+  output(
+    jsonOutput
+      ? builds
+      : builds.map(build => ({
+          id: build.id,
+          status: build.status,
+          createdAt: build.createdAt,
+          commit: (build.gitLastCommit ?? "").slice(0, 7),
+          tags: build.gitTags ?? "",
+          elapsed: build.elapsed != null ? `${Math.round(build.elapsed / 1000)}s` : "",
+          size: formatSize(build.buildSize),
+          deploy: build.deploy?.status ?? "",
+          current: build.current ? "*" : ""
+        }))
+  );
+};
+
+const APP_ENV_HELP = `ddc app env set <app-id> KEY=VALUE... [--from-file <file>]
+ddc app env unset <app-id> KEY...
+
+Sets or removes single env vars, the others stay. They apply on the next deploy.`;
+
+const cmdAppEnv = async (api, positional, flags) => {
+  const sub = positional[0];
+  const appId = positional[1];
+  const args = positional.slice(2);
+  if (flags.help || !appId || (sub !== "set" && sub !== "unset")) {
+    logger.info(APP_ENV_HELP);
+    process.exit(flags.help ? 0 : 1);
+  }
+
+  if (sub === "set") {
+    const fromFile = flags["from-file"]
+      ? parseEnvFile(fs.readFileSync(String(flags["from-file"]), "utf8"))
+      : {};
+    const vars = { ...fromFile, ...parseEnvAssignments(args) };
+    const keys = Object.keys(vars);
+    if (keys.length === 0) {
+      throw new Error("Nothing to set: give KEY=VALUE arguments or --from-file <file>");
+    }
+
+    const app = await api.updateAppEnv(appId, { update: vars });
+    logger.info(`Set ${keys.length} env var(s) on ${app.name}: ${keys.sort().join(", ")}`);
+    logger.info(`Redeploy to apply them: ddc app deploy --appId ${appId}`);
+    output({ id: appId, set: jsonOutput ? keys : keys.join(", ") });
+    return;
+  }
+
+  const invalid = args.filter(key => !ENV_KEY_PATTERN.test(key));
+  if (args.length === 0 || invalid.length > 0) {
+    throw new Error(
+      invalid.length > 0
+        ? `Not valid env var names: ${invalid.join(", ")}`
+        : "Nothing to unset: give the env var names"
+    );
+  }
+
+  const app = await api.updateAppEnv(appId, { delete: args });
+  logger.info(`Removed ${args.length} env var(s) from ${app.name}: ${args.join(", ")}`);
+  logger.info(`Redeploy to apply it: ddc app deploy --appId ${appId}`);
+  output({ id: appId, unset: jsonOutput ? args : args.join(", ") });
+};
+
+const APP_SCAN_HELP = `ddc app scan <app-id> [--fresh]            Scan the dependencies for vulnerabilities, wait and show the result
+ddc app scan get <app-id>                  Show the latest scan without running one
+ddc app scan report <app-id> [--scan <id>] [--output <file>|-] [--force]
+                                           Download the full JSON report (default the latest scan)`;
+
+const printScan = scan => {
+  if (!scan) {
+    logger.info("The app was never scanned. Run `ddc app scan <app-id>`.");
+    return;
+  }
+  output(jsonOutput ? scan : formatScanSummary(scan));
+};
+
+const cmdAppScan = async (api, positional, flags) => {
+  const sub = positional[0];
+  if (flags.help || !sub) {
+    logger.info(APP_SCAN_HELP);
+    process.exit(flags.help ? 0 : 1);
+  }
+
+  if (sub === "get" || sub === "report") {
+    const appId = positional[1];
+    if (!appId) {
+      logger.info(APP_SCAN_HELP);
+      process.exit(1);
+    }
+    if (sub === "get") {
+      printScan((await api.getAppScan(appId)).scan);
+      return;
+    }
+
+    const response = await api.downloadAppScanReport(appId, flags.scan);
+    const target = await saveDownload(
+      response,
+      flags.output || dispositionFileName(response) || `scan-${appId}.json`,
+      flags.force === true
+    );
+    if (target !== "-") {
+      logger.info(`Scan report saved to ${target}`);
+    }
+    return;
+  }
+
+  const appId = sub;
+  const task = await api.scanApp(appId, flags.fresh === true || undefined);
+  logger.info(`Dependency scan queued: task ${task.id}`);
+  await waitForTask(api, task.id, Number(flags.timeout) || DEFAULT_TIMEOUT);
+
+  const { scan } = await api.getAppScan(appId);
+  if (scan && scan.taskId !== task.id) {
+    logger.warn(`Showing a newer scan (task ${scan.taskId}) than task ${task.id}`);
+  }
+  printScan(scan);
+};
+
+const APP_PATCH_HELP = `ddc app patch <app-id> <file>... [--delete <path>]... --reason <text>
+
+Saves the local content of each file (path relative to the repository root, run it from there)
+as a patch applied on every build, without pushing to git. At most 10 files per patch.
+  --delete <path>    Delete the file in the build (repeat or comma separate)
+  --reason <text>    Why the files change (required)
+Propose the patches as a pull request with: ddc app pr <app-id>`;
+
+const cmdAppPatch = async (api, positional, flags) => {
+  const appId = positional[0];
+  const changed = positional.slice(1);
+  const deleted = [flags.delete]
+    .flat()
+    .filter(value => typeof value === "string")
+    .flatMap(value => value.split(","))
+    .map(value => value.trim())
+    .filter(value => value !== "");
+  if (flags.help || !appId || (changed.length === 0 && deleted.length === 0)) {
+    logger.info(APP_PATCH_HELP);
+    process.exit(flags.help ? 0 : 1);
+  }
+  if (typeof flags.reason !== "string" || !flags.reason.trim()) {
+    throw new Error("--reason <text> is required: say why the files change");
+  }
+
+  const files = collectPatchFiles(changed, deleted, file => fs.readFileSync(file, "utf8"));
+  const patch = await api.writeAppPatch(appId, { files, reason: flags.reason.trim() });
+  if (jsonOutput) {
+    output(patch);
+    return;
+  }
+
+  logger.info(`Patch ${patch.id} saved as ${patch.path}, applied on every build:`);
+  output(patch.files);
+  logger.info(
+    `Build it with \`ddc app build ${appId} --deploy\`, propose it with \`ddc app pr ${appId}\`.`
+  );
+};
+
+const cmdAppPr = async (api, positional, flags) => {
+  const appId = positional[0] || flags.appId;
+  if (!appId || flags.help) {
+    logger.info(
+      "ddc app pr <app-id> [--patch <patch-id>] [--title <text>] [--body <text> | --body-file <file>]\n" +
+        "  Opens a GitHub pull request with the app patches (up to --patch, default all)"
+    );
+    process.exit(appId ? 0 : 1);
+  }
+
+  const body = flags["body-file"]
+    ? fs.readFileSync(String(flags["body-file"]), "utf8")
+    : flags.body;
+  const data = Object.fromEntries(
+    Object.entries({ patchId: flags.patch, title: flags.title, body }).filter(
+      ([, value]) => typeof value === "string" && value !== ""
+    )
+  );
+
+  const changeRequest = await api.createChangeRequest(appId, data);
+  logger.info(`Pull request #${changeRequest.changeRequestId}: ${changeRequest.url}`);
+  output(
+    jsonOutput
+      ? changeRequest
+      : {
+          url: changeRequest.url,
+          branch: changeRequest.branch,
+          patches: changeRequest.patchIds.join(", "),
+          files: changeRequest.files.map(file => `${file.action} ${file.path}`).join(", ")
+        }
+  );
+};
+
+const formatBackupRow = backup => ({
+  id: backup.id,
+  type: backup.type ?? "",
+  status: backup.status ?? "draft",
+  app: backup.app?.name ?? "",
+  host: backup.host?.name ?? "",
+  service: backup.service ?? "",
+  size: formatSize(backup.size),
+  createdAt: backup.createdAt
+});
+
+/**
+ * Starts a backup task; with --wait waits for it and lists the backups it made.
+ * @param {"appId" | "hostId"} owner Field linking the backups to what was backed up
+ */
+const runBackup = async (api, task, owner, ownerId, flags) => {
+  logger.info(`Backup queued: task ${task.id}`);
+  if (!flags.wait) {
+    output(task);
+    return;
+  }
+
+  await waitForTask(api, task.id, Number(flags.timeout) || BACKUP_TIMEOUT);
+  const backups = (await api.listBackups("all")).filter(
+    backup =>
+      backup[owner] === ownerId && new Date(backup.createdAt) >= new Date(task.createdAt)
+  );
+  output(jsonOutput ? backups : backups.map(formatBackupRow));
+};
+
+const cmdAppBackup = async (api, positional, flags) => {
+  const appId = positional[0] || flags.appId;
+  if (!appId || flags.help) {
+    logger.info("ddc app backup <app-id> [--wait] [--timeout <ms>]");
+    process.exit(appId ? 0 : 1);
+  }
+  await runBackup(api, await api.backupApp(appId), "appId", appId, flags);
+};
+
+const cmdHostBackup = async (api, positional, flags) => {
+  const hostId = positional[0] || flags.hostId;
+  if (!hostId || flags.help) {
+    logger.info("ddc host backup <host-id> [--wait] [--timeout <ms>]");
+    process.exit(hostId ? 0 : 1);
+  }
+  await runBackup(api, await api.backupHost(hostId), "hostId", hostId, flags);
+};
+
+const BACKUP_HELP = `ddc backup list [--app <app-id>] [--host <host-id>] [--status <status>] [--limit <n>]
+ddc backup get <backup-id>
+ddc backup download <backup-id> [--output <file>|-] [--force]`;
+
+const cmdBackup = async (api, positional, flags) => {
+  const sub = positional[0];
+  if (flags.help || !sub) {
+    logger.info(BACKUP_HELP);
+    process.exit(flags.help ? 0 : 1);
+  }
+
+  if (sub === "list" || sub === "ls") {
+    const appId = flags.app || flags.appId;
+    const hostId = flags.host || flags.hostId;
+    const backups = (await api.listBackups(flags.status || "all"))
+      .filter(backup => !appId || backup.appId === appId)
+      .filter(backup => !hostId || backup.hostId === hostId)
+      .slice(0, Number(flags.limit) || 20);
+    output(jsonOutput ? backups : backups.map(formatBackupRow));
+    return;
+  }
+
+  const backupId = positional[1];
+  if (!backupId) {
+    logger.info(BACKUP_HELP);
+    process.exit(1);
+  }
+
+  if (sub === "get") {
+    const backup = await api.getBackup(backupId);
+    output(
+      jsonOutput
+        ? backup
+        : Object.fromEntries(
+            Object.entries(backup).map(([key, value]) => [key, formatFieldValue(value)])
+          )
+    );
+    return;
+  }
+
+  if (sub === "download") {
+    const response = await api.downloadBackup(backupId);
+    const target = await saveDownload(
+      response,
+      flags.output || dispositionFileName(response) || `backup-${backupId}`,
+      flags.force === true
+    );
+    if (target !== "-") {
+      logger.info(`Backup saved to ${target}`);
+    }
+    return;
+  }
+
+  logger.error(BACKUP_HELP);
   process.exit(1);
 };
 
@@ -2915,6 +3374,7 @@ COMMANDS
   host destroy <id>             Deprovision and permanently delete a host
   host remove <id>              Remove a host from DollarDeploy (keeps the server)
   host prepare <id>             Prepare a host for deployment
+  host backup <id>              Back up a host's services (--wait to wait for it)
 ${INSPECT_COMMANDS_HELP}
   host service list <id>        List services installed on a host
   host service get <id> <sid>   Show a single service on a host
@@ -2931,6 +3391,19 @@ ${INSPECT_COMMANDS_HELP}
   app deploy --url <url>        Redeploy existing app with the same repository URL
   app build <app-id>            Build an app (optionally deploy)
   app remove <id>               Undeploy an app (and delete it unless --keep)
+  app health <id>               Check the app answers, from DollarDeploy (--fresh)
+  app builds <id>               List the app builds and their deploys
+  app env set <id> K=V...       Set single env vars (--from-file .env), others stay
+  app env unset <id> K...       Remove single env vars
+  app scan <id>                 Scan dependencies for vulnerabilities and show the result
+  app scan get <id>             Show the latest dependency scan
+  app scan report <id>          Download the full scan report (JSON)
+  app patch <id> <file>...      Save local files as a patch applied on every build (--reason)
+  app pr <id>                   Open a GitHub pull request with the app patches
+  app backup <id>               Back up an app (--wait to wait for it)
+  backup list                   List backups (--app/--host/--status)
+  backup get <id>               Show a backup
+  backup download <id>          Download a backup (--output <file>)
   ssh list                      List all SSH keys
   ssh add <private-key-file>    Add an SSH key to your account
   ssh remove <id>               Delete an SSH key from your account
@@ -3242,6 +3715,8 @@ const main = async () => {
         await cmdHostInspect(api, positional.slice(2), flags);
       } else if (subcommand === "service" || subcommand === "services") {
         await cmdHostService(api, positional.slice(2), flags);
+      } else if (subcommand === "backup") {
+        await cmdHostBackup(api, positional.slice(2), flags);
       } else if (subcommand === "destroy") {
         await cmdHostDestroy(api, positional.slice(2), flags);
       } else if (subcommand === "remove" || subcommand === "rm") {
@@ -3265,6 +3740,20 @@ const main = async () => {
         await cmdAppBuild(api, positional.slice(2), flags);
       } else if (subcommand === "deploy") {
         await cmdAppDeploy(api, positional.slice(2), flags);
+      } else if (subcommand === "health") {
+        await cmdAppHealth(api, positional.slice(2), flags);
+      } else if (subcommand === "builds") {
+        await cmdAppBuilds(api, positional.slice(2), flags);
+      } else if (subcommand === "env") {
+        await cmdAppEnv(api, positional.slice(2), flags);
+      } else if (subcommand === "scan") {
+        await cmdAppScan(api, positional.slice(2), flags);
+      } else if (subcommand === "patch") {
+        await cmdAppPatch(api, positional.slice(2), flags);
+      } else if (subcommand === "pr") {
+        await cmdAppPr(api, positional.slice(2), flags);
+      } else if (subcommand === "backup") {
+        await cmdAppBackup(api, positional.slice(2), flags);
       } else if (subcommand === "remove" || subcommand === "rm") {
         await cmdAppRemove(api, positional.slice(2), flags);
       } else {
@@ -3295,6 +3784,8 @@ const main = async () => {
       }
     } else if (command === "task") {
       await cmdTask(api, positional.slice(1), flags);
+    } else if (command === "backup" || command === "backups") {
+      await cmdBackup(api, positional.slice(1), flags);
     } else if (command === "cron") {
       await cmdCron(api, positional.slice(1), flags);
     } else if (command === "logs") {
@@ -3335,5 +3826,8 @@ module.exports = {
   startCallbackServer,
   REVOKED_TOKEN_MESSAGE,
   waitForTask,
-  checkUrl
+  waitForAppHealth,
+  parseEnvAssignments,
+  collectPatchFiles,
+  formatScanSummary
 };
