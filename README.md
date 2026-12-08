@@ -584,6 +584,23 @@ ddc app backup <app-id>
 ddc app backup <app-id> --wait
 ```
 
+### `ddc agent`
+
+Run and supervise Ops AI agents. The `dollardeploy-app-dep-fix` agent (the default type) reads the latest `ddc app scan`, fixes the vulnerable dependencies in a sandbox, verifies the fix with a build and saves it as an app patch, then can propose it as a pull request. Tool calls that change things wait for your approval.
+
+```bash
+ddc agent run <app-id>                 # Start a run, prints its id
+ddc agent run <app-id> --follow        # Start and follow it, asks y/n for each approval
+ddc agent follow <run-id>              # Follow a running run (Ctrl+C stops following, not the run)
+ddc agent list --app <app-id>          # Runs with status, result and pull request
+ddc agent get <run-id>                 # Result, summary, patches and the pending approval
+ddc agent approve <run-id>             # Approve the tool call the run waits on
+ddc agent reject <run-id> --reason "Keep express 4"
+ddc agent abort <run-id> --yes         # Stop the run and remove its sandbox
+```
+
+`--follow` and `follow` wait up to 60 minutes (`--timeout <ms>`) and exit with 1 unless the run completes. Without a terminal they print the pending approval and keep waiting for someone to answer it with `ddc agent approve` or `reject`.
+
 ### `ddc backup`
 
 List, show and download backups.

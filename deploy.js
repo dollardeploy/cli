@@ -740,6 +740,12 @@ const createApiClient = (auth, { onInvalidToken } = {}) => {
       download(withQuery(`/api/app/${encodeURIComponent(id)}/scan/report`, { scanId })),
     writeAppPatch: (id, data) => post(`/api/app/${encodeURIComponent(id)}/patch`, data),
     listAppFiles: id => get(`/api/app/${encodeURIComponent(id)}/file`),
+    startAgentRun: data => post("/api/ai/agent", data),
+    listAgentRuns: query => get(withQuery("/api/ai/agent", query)),
+    getAgentRun: id => get(`/api/ai/agent/${encodeURIComponent(id)}`),
+    respondAgentApproval: (id, data) =>
+      post(`/api/ai/agent/${encodeURIComponent(id)}/approval`, data),
+    abortAgentRun: id => post(`/api/ai/agent/${encodeURIComponent(id)}/abort`),
     deleteAppFile: (id, fileId) =>
       del(`/api/app/${encodeURIComponent(id)}/file/${encodeURIComponent(fileId)}`),
     createChangeRequest: (id, data) =>
@@ -1102,7 +1108,16 @@ const printDeployOverview = ({
 // ─── Argument parser ─────────────────────────────────────────────────────────
 
 /** Switches that never take a value, so `--no-browser <id>` keeps <id> as a positional argument */
-const BOOLEAN_FLAGS = ["no-browser", "paste", "fresh", "wait", "force", "yes", "keep"];
+const BOOLEAN_FLAGS = [
+  "no-browser",
+  "paste",
+  "fresh",
+  "wait",
+  "force",
+  "yes",
+  "keep",
+  "follow"
+];
 /** Flags that may repeat, e.g. `--env A=1 --env B=2` */
 const MULTI_VALUE_FLAGS = ["env", "delete"];
 
@@ -3205,6 +3220,240 @@ const cmdBackup = async (api, positional, flags) => {
   process.exit(1);
 };
 
+// --- Ops AI agents ---
+
+const DEFAULT_AGENT_TYPE = "dollardeploy-app-dep-fix";
+const AGENT_RUN_DONE_STATUSES = ["completed", "failed", "aborted"];
+/** Agent runs take up to 150 steps, with builds in between */
+const AGENT_FOLLOW_TIMEOUT = 60 * 60 * 1000;
+
+/** The pull request of a run, i.e. "#222 open" */
+const formatChangeRequest = run =>
+  run.changeRequestId ? `#${run.changeRequestId} ${run.changeRequestState ?? "open"}` : "";
+
+const formatAgentRunRow = run => ({
+  id: run.threadId,
+  type: run.agentType,
+  app: run.appId ?? "",
+  status: run.status,
+  result: run.result?.status ?? "",
+  pr: formatChangeRequest(run),
+  step: shorten(run.step ?? "", 50),
+  createdAt: run.createdAt
+});
+
+/**
+ * Tool call arguments in a few readable lines: long strings shortened, lists of files as their
+ * paths, so a patch approval does not print whole file contents.
+ */
+const summarizeToolArgs = args => {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return [shorten(JSON.stringify(args ?? null), 200)];
+  }
+  return Object.entries(args).map(([key, value]) => {
+    if (typeof value === "string") {
+      return `${key}: ${shorten(value, 200)}`;
+    }
+    if (Array.isArray(value) && value.every(item => item && typeof item.path === "string")) {
+      return `${key}: ${value.map(item => (item.delete ? `delete ${item.path}` : item.path)).join(", ")}`;
+    }
+    return `${key}: ${shorten(JSON.stringify(value), 200)}`;
+  });
+};
+
+const describePendingApproval = run =>
+  [
+    `Run ${run.threadId} waits for your approval of ${run.pendingApproval.toolName}:`,
+    ...summarizeToolArgs(run.pendingApproval.args).map(line => "  " + line)
+  ].join("\n");
+
+const printAgentRun = run => {
+  if (jsonOutput) {
+    output(run);
+    return;
+  }
+  output({
+    id: run.threadId,
+    title: run.title ?? "",
+    type: run.agentType,
+    app: run.appId ?? "",
+    status: run.status,
+    step: run.step ?? "",
+    result: run.result?.status ?? "",
+    fixed: (run.result?.fixed ?? []).join(", "),
+    skipped: (run.result?.skipped ?? []).join("; "),
+    summary: run.summary ?? "",
+    patches: (run.patchIds ?? []).join(", "),
+    pr: run.changeRequestUrl
+      ? `${formatChangeRequest(run)} ${run.changeRequestUrl}`
+      : formatChangeRequest(run),
+    pendingApproval: run.pendingApproval ? run.pendingApproval.toolName : "",
+    createdAt: run.createdAt,
+    finishedAt: run.finishedAt ?? ""
+  });
+  if (run.pendingApproval) {
+    logger.info("\n" + describePendingApproval(run));
+  }
+};
+
+/**
+ * Polls an agent run until it ends, printing each new status and step. A pending approval is
+ * passed to ask once per tool call: it answers it (true/false), or returns undefined to leave it.
+ * @param {{ getAgentRun: Function, respondAgentApproval: Function }} api
+ * @param {string} runId
+ * @param {{ ask?: (run: object) => Promise<boolean | undefined>, interval?: number, timeout?: number }} [options]
+ * @returns {Promise<object>} The finished run
+ */
+const followAgentRun = async (
+  api,
+  runId,
+  { ask, interval = 3000, timeout = AGENT_FOLLOW_TIMEOUT } = {}
+) => {
+  const startTime = Date.now();
+  const askedToolCalls = new Set();
+  let last = "";
+
+  while (Date.now() - startTime < timeout) {
+    const run = await api.getAgentRun(runId);
+    const current = `${run.status} ${run.step ?? ""}`;
+    if (current !== last) {
+      logger.info(`Agent run ${run.status}${run.step ? ": " + run.step : ""}`);
+      last = current;
+    }
+
+    if (AGENT_RUN_DONE_STATUSES.includes(run.status)) {
+      return run;
+    }
+
+    const pending = run.status === "waiting" ? run.pendingApproval : undefined;
+    if (pending && !askedToolCalls.has(pending.toolCallId)) {
+      askedToolCalls.add(pending.toolCallId);
+      logger.info(describePendingApproval(run));
+      const approved = ask ? await ask(run) : undefined;
+      if (approved === undefined) {
+        logger.info(
+          `Answer it with \`ddc agent approve ${runId}\` or \`ddc agent reject ${runId}\`.`
+        );
+      } else {
+        await api.respondAgentApproval(runId, { toolCallId: pending.toolCallId, approved });
+        logger.info(approved ? "Approved." : "Rejected.");
+      }
+    }
+
+    await sleep(interval);
+  }
+
+  throw new Error(
+    `Agent run ${runId} still runs after ${Math.round(timeout / 60000)} minutes, follow it again with \`ddc agent follow ${runId}\``
+  );
+};
+
+/** Follows a run in the terminal, asking for approvals when someone is there to answer */
+const followAgentRunInTerminal = async (api, runId, flags) => {
+  logger.info(
+    `Following run ${runId}. Ctrl+C stops following, the run goes on (stop it with \`ddc agent abort ${runId}\`).`
+  );
+  const canAsk = process.stdin.isTTY && process.stderr.isTTY;
+  const run = await followAgentRun(api, runId, {
+    ask: canAsk ? () => confirm("Approve?") : undefined,
+    timeout: Number(flags.timeout) || AGENT_FOLLOW_TIMEOUT
+  });
+  printAgentRun(run);
+  if (run.status !== "completed") {
+    process.exitCode = 1;
+  }
+};
+
+const AGENT_HELP = `ddc agent run <app-id> [--type <type>] [--follow]   Start an agent run on an app
+ddc agent follow <run-id>                            Show progress, answer approvals, wait for the end
+ddc agent list [--app <app-id>] [--type <type>]      List agent runs
+ddc agent get <run-id>                               Show a run, its result and pending approval
+ddc agent approve <run-id>                           Approve the tool call the run waits on
+ddc agent reject <run-id> [--reason <text>]          Reject it, the agent goes on without it
+ddc agent abort <run-id> [--yes]                     Stop a run and remove its sandbox
+
+Agent types: ${DEFAULT_AGENT_TYPE} (default) fixes vulnerable dependencies found by
+\`ddc app scan\`, verifies the fix with a build and saves it as an app patch.`;
+
+const cmdAgent = async (api, positional, flags) => {
+  const sub = positional[0];
+  const id = positional[1];
+  if (flags.help || !sub || (sub !== "list" && sub !== "ls" && !id)) {
+    logger.info(AGENT_HELP);
+    process.exit(flags.help ? 0 : 1);
+  }
+
+  if (sub === "run") {
+    const run = await api.startAgentRun({
+      type: flags.type || DEFAULT_AGENT_TYPE,
+      appId: id
+    });
+    logger.info(`Agent run ${run.threadId} started: ${run.title ?? run.agentType}`);
+    if (flags.follow) {
+      await followAgentRunInTerminal(api, run.threadId, flags);
+      return;
+    }
+    output(jsonOutput ? run : formatAgentRunRow(run));
+    logger.info(`Follow it with \`ddc agent follow ${run.threadId}\`.`);
+    return;
+  }
+
+  if (sub === "follow") {
+    await followAgentRunInTerminal(api, id, flags);
+    return;
+  }
+
+  if (sub === "list" || sub === "ls") {
+    const runs = await api.listAgentRuns({
+      appId: flags.app || flags.appId,
+      type: flags.type
+    });
+    output(jsonOutput ? runs : runs.map(formatAgentRunRow));
+    return;
+  }
+
+  if (sub === "get") {
+    printAgentRun(await api.getAgentRun(id));
+    return;
+  }
+
+  if (sub === "approve" || sub === "reject") {
+    const run = await api.getAgentRun(id);
+    if (run.status !== "waiting" || !run.pendingApproval) {
+      throw new Error(`Run ${id} is ${run.status} and does not wait for an approval`);
+    }
+    logger.info(describePendingApproval(run));
+    const approved = sub === "approve";
+    const reason = typeof flags.reason === "string" ? flags.reason : undefined;
+    const updated = await api.respondAgentApproval(id, {
+      toolCallId: run.pendingApproval.toolCallId,
+      approved,
+      ...(reason ? { reason } : {})
+    });
+    logger.info(approved ? "Approved." : "Rejected.");
+    output(jsonOutput ? updated : formatAgentRunRow(updated));
+    return;
+  }
+
+  if (sub === "abort") {
+    if (!flags.yes && !flags.force) {
+      const ok = await confirm(
+        `This stops agent run ${id} and removes its sandbox.\nContinue?`
+      );
+      if (!ok) {
+        logger.info("Aborted.");
+        return;
+      }
+    }
+    const run = await api.abortAgentRun(id);
+    output(jsonOutput ? run : formatAgentRunRow(run));
+    return;
+  }
+
+  logger.error(AGENT_HELP);
+  process.exit(1);
+};
+
 // ─── Cron ────────────────────────────────────────────────────────────────────
 
 // Collect a cron create/update payload from CLI flags. On update, the target
@@ -3477,6 +3726,12 @@ ${INSPECT_COMMANDS_HELP}
   app patch <id> <file>...      Save local files as a patch applied on every build (--reason)
   app pr <id>                   Open a GitHub pull request with the app patches
   app backup <id>               Back up an app (--wait to wait for it)
+  agent run <app-id>            Start an Ops AI agent run, i.e. fix vulnerable deps (--follow)
+  agent follow <run-id>         Follow a run and answer its approvals
+  agent list                    List agent runs (--app/--type)
+  agent get <run-id>            Show a run, its result and pending approval
+  agent approve|reject <run-id> Answer the tool call the run waits on
+  agent abort <run-id>          Stop a run
   backup list                   List backups (--app/--host/--status)
   backup get <id>               Show a backup
   backup download <id>          Download a backup (--output <file>)
@@ -3860,6 +4115,8 @@ const main = async () => {
       }
     } else if (command === "task") {
       await cmdTask(api, positional.slice(1), flags);
+    } else if (command === "agent" || command === "agents") {
+      await cmdAgent(api, positional.slice(1), flags);
     } else if (command === "backup" || command === "backups") {
       await cmdBackup(api, positional.slice(1), flags);
     } else if (command === "cron") {
@@ -3907,5 +4164,7 @@ module.exports = {
   collectPatchFiles,
   formatPatchRow,
   patchChainFrom,
+  followAgentRun,
+  summarizeToolArgs,
   formatScanSummary
 };
