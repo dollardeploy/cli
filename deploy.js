@@ -3223,6 +3223,16 @@ const cmdBackup = async (api, positional, flags) => {
 // --- Ops AI agents ---
 
 const DEFAULT_AGENT_TYPE = "dollardeploy-app-dep-fix";
+const BUILD_FIX_AGENT_TYPE = "dollardeploy-app-build-fix";
+/** Short names for --type, the full agent type works too */
+const AGENT_TYPE_ALIASES = {
+  "dep-fix": DEFAULT_AGENT_TYPE,
+  "build-fix": BUILD_FIX_AGENT_TYPE,
+  "deploy-fix": BUILD_FIX_AGENT_TYPE
+};
+
+/** The agent type for --type: a short name, a full type, or the default */
+const toAgentType = type => (type ? (AGENT_TYPE_ALIASES[type] ?? type) : DEFAULT_AGENT_TYPE);
 const AGENT_RUN_DONE_STATUSES = ["completed", "failed", "aborted"];
 /** Agent runs take up to 150 steps, with builds in between */
 const AGENT_FOLLOW_TIMEOUT = 60 * 60 * 1000;
@@ -3364,7 +3374,8 @@ const followAgentRunInTerminal = async (api, runId, flags) => {
   }
 };
 
-const AGENT_HELP = `ddc agent run <app-id> [--type <type>] [--follow]   Start an agent run on an app
+const AGENT_HELP = `ddc agent run <app-id> [--type <type>] [--task <task-id>] [--follow]
+                                                     Start an agent run on an app
 ddc agent follow <run-id>                            Show progress, answer approvals, wait for the end
 ddc agent list [--app <app-id>] [--type <type>]      List agent runs
 ddc agent get <run-id>                               Show a run, its result and pending approval
@@ -3372,8 +3383,12 @@ ddc agent approve <run-id>                           Approve the tool call the r
 ddc agent reject <run-id> [--reason <text>]          Reject it, the agent goes on without it
 ddc agent abort <run-id> [--yes]                     Stop a run and remove its sandbox
 
-Agent types: ${DEFAULT_AGENT_TYPE} (default) fixes vulnerable dependencies found by
-\`ddc app scan\`, verifies the fix with a build and saves it as an app patch.`;
+Agent types (--type):
+  dep-fix (${DEFAULT_AGENT_TYPE}, default)   Fixes the vulnerable dependencies found by
+      \`ddc app scan\`, verifies the fix with a build and saves it as an app patch.
+  build-fix (${BUILD_FIX_AGENT_TYPE})   Fixes a failed build or deploy: app settings,
+      env vars, custom files or a code patch, then builds or deploys again.
+      --task <task-id> picks the failed task, default the app's latest failed one.`;
 
 const cmdAgent = async (api, positional, flags) => {
   const sub = positional[0];
@@ -3385,8 +3400,9 @@ const cmdAgent = async (api, positional, flags) => {
 
   if (sub === "run") {
     const run = await api.startAgentRun({
-      type: flags.type || DEFAULT_AGENT_TYPE,
-      appId: id
+      type: toAgentType(flags.type),
+      appId: id,
+      ...(flags.task ? { taskId: flags.task } : {})
     });
     logger.info(`Agent run ${run.threadId} started: ${run.title ?? run.agentType}`);
     if (flags.follow) {
@@ -3406,7 +3422,7 @@ const cmdAgent = async (api, positional, flags) => {
   if (sub === "list" || sub === "ls") {
     const runs = await api.listAgentRuns({
       appId: flags.app || flags.appId,
-      type: flags.type
+      type: flags.type ? toAgentType(flags.type) : undefined
     });
     output(jsonOutput ? runs : runs.map(formatAgentRunRow));
     return;
@@ -3726,7 +3742,7 @@ ${INSPECT_COMMANDS_HELP}
   app patch <id> <file>...      Save local files as a patch applied on every build (--reason)
   app pr <id>                   Open a GitHub pull request with the app patches
   app backup <id>               Back up an app (--wait to wait for it)
-  agent run <app-id>            Start an Ops AI agent run, i.e. fix vulnerable deps (--follow)
+  agent run <app-id>            Start an Ops AI agent run: fix vulnerable deps, or a failed build (--type build-fix)
   agent follow <run-id>         Follow a run and answer its approvals
   agent list                    List agent runs (--app/--type)
   agent get <run-id>            Show a run, its result and pending approval
@@ -4147,6 +4163,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  toAgentType,
   browserLogin,
   createApiClient,
   createPkce,
