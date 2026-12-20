@@ -3386,7 +3386,7 @@ ddc agent abort <run-id> [--yes]                     Stop a run and remove its s
 Agent types (--type):
   dep-fix (${DEFAULT_AGENT_TYPE}, default)   Fixes the vulnerable dependencies found by
       \`ddc app scan\`, verifies the fix with a build and saves it as an app patch.
-  build-fix (${BUILD_FIX_AGENT_TYPE})   Fixes a failed build or deploy: app settings,
+  deploy-fix (${BUILD_FIX_AGENT_TYPE}, or build-fix)   Fixes a failed build or deploy: app settings,
       env vars, custom files or a code patch, then builds or deploys again.
       --task <task-id> picks the failed task, default the app's latest failed one.`;
 
@@ -3742,7 +3742,7 @@ ${INSPECT_COMMANDS_HELP}
   app patch <id> <file>...      Save local files as a patch applied on every build (--reason)
   app pr <id>                   Open a GitHub pull request with the app patches
   app backup <id>               Back up an app (--wait to wait for it)
-  agent run <app-id>            Start an Ops AI agent run: fix vulnerable deps, or a failed build (--type build-fix)
+  agent run <app-id>            Start an Ops AI agent run: fix vulnerable deps, or a failed build or deploy (--type deploy-fix)
   agent follow <run-id>         Follow a run and answer its approvals
   agent list                    List agent runs (--app/--type)
   agent get <run-id>            Show a run, its result and pending approval

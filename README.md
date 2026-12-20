@@ -589,12 +589,12 @@ ddc app backup <app-id> --wait
 Run and supervise Ops AI agents. Tool calls that change things wait for your approval.
 
 - `dep-fix` (`dollardeploy-app-dep-fix`, the default type) reads the latest `ddc app scan`, fixes the vulnerable dependencies in a sandbox, verifies the fix with a build and saves it as an app patch, then can propose it as a pull request.
-- `build-fix` (`dollardeploy-app-build-fix`) fixes a failed build or deploy: it changes app settings, env vars or custom files, or saves a code patch, then builds or deploys again. Settings changes always ask first. `--task <task-id>` picks the failed task; without it, the app's latest failed build or deploy.
+- `deploy-fix` (`dollardeploy-app-build-fix`, also `build-fix`) fixes a failed build or deploy: it changes app settings, env vars or custom files, or saves a code patch, then builds or deploys again. Settings changes always ask first. `--task <task-id>` picks the failed task; without it, the app's latest failed build or deploy.
 
 ```bash
 ddc agent run <app-id>                 # Start a run, prints its id
 ddc agent run <app-id> --follow        # Start and follow it, asks y/n for each approval
-ddc agent run <app-id> --type build-fix --follow   # Fix the app's latest failed build or deploy
+ddc agent run <app-id> --type deploy-fix --follow  # Fix the app's latest failed build or deploy
 ddc agent follow <run-id>              # Follow a running run (Ctrl+C stops following, not the run)
 ddc agent list --app <app-id>          # Runs with status, result and pull request
 ddc agent get <run-id>                 # Result, summary, patches and the pending approval
